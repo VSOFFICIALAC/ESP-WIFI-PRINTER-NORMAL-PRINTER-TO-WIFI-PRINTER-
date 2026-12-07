@@ -1,0 +1,49 @@
+Pantum M6518 Wi-Fi print server
+===============================
+
+The ESP32-S3 stays connected to the printer by USB. Windows uses the
+installed Pantum M6500 Series driver to prepare the job. The ESP32-S3
+receives the job over Wi-Fi on TCP port 9100 and sends it over USB.
+
+1. Connect the ESP32-S3 to this PC with a USB data cable. On a two-port
+   board, use UART/COM for flashing and reserve native USB/OTG for the
+   printer. Check the actual board model before choosing a firmware image.
+2. After flashing, power the ESP32-S3 and connect the printer to its USB
+   host port using your printer cable and a host adapter if needed.
+   USB host mode needs 5 V on VBUS. Check the board's documentation for
+   any board-specific power switch or jumper before modifying hardware.
+3. Join ESP32-PrintServer (setup password 12345678) and open
+   http://192.168.4.1. Select your home Wi-Fi and enter its password
+   directly on that page. No Wi-Fi credentials are stored in these files.
+4. Rejoin your home network and open the ESP32's assigned IP address.
+   The dashboard should show a connected USB printer.
+5. In Windows, add a second printer manually using a Standard TCP/IP Port
+   at the ESP32's IP address. Select RAW port 9100, clear SNMP Status
+   Enabled, and choose the Pantum M6500 Series driver already on this PC.
+   Print a one-page Windows test page.
+
+If the ESP32 detects the printer but the test page fails, the Pantum driver
+may need USB exchanges that this RAW bridge does not forward. If the
+dashboard never detects the printer, check USB host power, then inspect
+the printer's USB interfaces before changing PRINTER_INTERFACE_NUMBER.
+
+This setup is for Windows printing. Scanning and mobile printing are
+outside this build. The optional OLED, PJL status polling, and the
+upstream HP-specific IPP print service are disabled.
+
+Firmware source
+https://github.com/WARMW00D/ESP32-S3-PrintServer
+Upstream revision a08ae8471f544674274d60ccd842d775896b04a0
+
+Windows USB history on this PC records Pantum 232B:0E20, with USB printer
+class 07/01/02 on interface 0 and scanning on interface 1. The firmware
+is set to use interface 0. Printing still needs a physical test.
+
+Built and verified firmware
+--------------------------
+ESP32-S3-N16R8-print-server.bin is the full image for an ESP32-S3 with
+16 MB flash and 8 MB octal PSRAM. Use flash offset 0x0. It was compiled
+with Arduino-ESP32 3.3.10, EspUsbHost 2.10.0 and Adafruit NeoPixel 1.15.5.
+SHA-256: 0422B5245E69AE7C3B10ECE091FECF71FC1B3B536772A1146008F2D3E97EF194
+The project dashboard defaults to English. Upload and a physical test
+page are pending until the ESP32-S3 and printer can be connected.
