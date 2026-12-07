@@ -4,6 +4,10 @@ Give a USB printer Wi-Fi connectivity with an ESP32-S3 print server. It receives
 
 The walkthrough uses Windows 11 and a Standard TCP/IP printer port. The screenshots show one example printer and network. Use the driver for your own printer model and the IP address assigned to your ESP32.
 
+## Wiring diagram
+
+![ESP32-S3 Wi-Fi printer wiring diagram with photos of the OLED, ESP32-S3 pinout, and USB-A socket](docs/images/esp32-s3-wifi-printer-wiring.png)
+
 ## Before adding the printer
 
 1. Upload the [Arduino sketch](ESP32-S3-PrintServer/ESP32-S3-PrintServer.ino) to your ESP32-S3. Connect the printer to the ESP32-S3's native USB host/OTG port, then power on both devices.
