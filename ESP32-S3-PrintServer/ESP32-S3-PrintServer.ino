@@ -142,11 +142,16 @@ Adafruit_NeoPixel pixel(RGB_LED_COUNT, RGB_LED_PIN, NEO_GRB + NEO_KHZ800);
 Adafruit_SSD1306 oled(OLED_SCREEN_WIDTH, OLED_SCREEN_HEIGHT, &Wire, OLED_RESET_PIN);
 bool oledReady = false;
 
-// Clear the OLED after a fixed interval to protect it from burn-in. Black OLED pixels
-// turn off when the cleared buffer is sent.
+// Blank the idle display to protect it from burn-in.
 const unsigned long OLED_BURN_IN_PROTECT_MS = 30UL * 60UL * 1000UL; // 30 minutes.
+const unsigned long OLED_PRINT_RESULT_MS = 6000;
 unsigned long oledOnSinceMs = 0;
 bool oledBurnInProtected = false;
+bool oledPrintActive = false;
+bool oledPrintResult = false;
+bool oledProgressShown = false;
+unsigned long oledLastProgressMs = 0;
+String oledLastIp;
 #endif
 
 // ---- SSDP / UPnP ----
@@ -345,25 +350,74 @@ void drawOledIpLineAutoSize(const String &text) {
 
 void updateOledIp(const String &ip) {
   if (!oledReady) return;
-  if (oledBurnInProtected) return; // Keep the screen blank until the next reboot.
+  if (oledBurnInProtected || oledPrintActive) return;
+
+  if (oledPrintResult) {
+    if (millis() - oledOnSinceMs < OLED_PRINT_RESULT_MS) return;
+    oledPrintResult = false;
+  }
 
   if (millis() - oledOnSinceMs >= OLED_BURN_IN_PROTECT_MS) {
     oledBurnInProtected = true;
     oled.clearDisplay();
     oled.display();
-    Serial.println("[OLED] Display blanked after 30 minutes to prevent burn-in.");
+    Serial.println("[OLED] Display blanked after 30 minutes without print activity.");
     return;
   }
 
   // Only redraw when the IP changes to avoid unnecessary I2C traffic.
-  static String lastShown = "\x01"; // Start with a sentinel that differs from every valid IP.
-  if (ip == lastShown) return;
-  lastShown = ip;
+  if (ip == oledLastIp) return;
+  oledLastIp = ip;
 
   oled.clearDisplay();
   drawOledIpLineAutoSize(ip);
   oled.display();
 }
+
+void drawOledPrintStatus(const char *title, const char *detail) {
+  oled.clearDisplay();
+  oled.setFont(nullptr);
+  drawOledIpLine(title, 2, 15);
+  drawOledIpLine(detail, 1, 42);
+  oled.setFont(&OLED_FONT);
+  oled.display();
+}
+
+void beginOledPrint() {
+  if (!oledReady) return;
+  oledBurnInProtected = false;
+  oledPrintActive = true;
+  oledPrintResult = false;
+  oledProgressShown = false;
+  oledLastIp = "";
+  drawOledPrintStatus("Connected", "Waiting for data");
+}
+
+void updateOledPrintProgress(uint32_t bytes) {
+  if (!oledReady || !oledPrintActive) return;
+  const unsigned long now = millis();
+  if (oledProgressShown && now - oledLastProgressMs < 500) return;
+  oledProgressShown = true;
+  oledLastProgressMs = now;
+  char detail[22];
+  if (bytes < 1024) snprintf(detail, sizeof(detail), "%lu bytes queued", (unsigned long)bytes);
+  else snprintf(detail, sizeof(detail), "%lu KiB queued", (unsigned long)(bytes / 1024));
+  drawOledPrintStatus("Sending", detail);
+}
+
+void endOledPrint(const char *title, const char *detail) {
+  if (!oledReady) return;
+  oledBurnInProtected = false;
+  oledPrintActive = false;
+  oledPrintResult = true;
+  oledOnSinceMs = millis();
+  oledLastIp = "";
+  drawOledPrintStatus(title, detail);
+}
+#else
+void beginOledPrint() {}
+void updateOledPrintProgress(uint32_t) {}
+void endOledPrint(const char *, const char *) {}
 #endif
 
 // Recalculate the idle LED state when Wi-Fi or printer availability changes, or after a
@@ -1505,9 +1559,12 @@ void mobileActivity(bool active) {
 void handleRawClient(WiFiClient &client) {
   Serial.printf("[RAW] Client connected: %s\n", client.remoteIP().toString().c_str());
   setLedState(LED_STATE_PRINTING);
+  beginOledPrint();
 
   uint32_t jobBytes = 0;
   uint32_t lastDataMs = millis();
+  bool writeOk = true;
+  bool idleTimeout = false;
 
   while (client.connected()) {
     int avail = client.available();
@@ -1519,12 +1576,15 @@ void handleRawClient(WiFiClient &client) {
         jobBytes += n;
         if (!sendToPrinter(chunkBuffer, n)) {
           Serial.println("[USB] Printer write failed. Aborting the job.");
+          writeOk = false;
           break;
         }
+        updateOledPrintProgress(jobBytes);
       }
     } else {
       if (millis() - lastDataMs > 15000) {
         Serial.println("[RAW] Connection idle timeout. Closing the connection.");
+        idleTimeout = true;
         break;
       }
       delay(2);
@@ -1537,6 +1597,10 @@ void handleRawClient(WiFiClient &client) {
   // Wait for all queued USB transfers and check their result. jobBytes alone only
   // measures the TCP input.
   bool flushOk = flushPrinterQueue(10000);
+  if (!writeOk || !flushOk) endOledPrint("USB error", "Check the printer");
+  else if (jobBytes == 0) endOledPrint("No data", "Connection closed");
+  else if (idleTimeout) endOledPrint("Idle", "No more data");
+  else endOledPrint("Sent", "USB transfer done");
   Serial.printf("[RAW] Client disconnected. Job: %u bytes. %s\n", jobBytes,
                 flushOk ? "The USB queue confirmed all transfers." :
                           "The USB queue reported an error or timeout at the end of the job.");
@@ -1632,6 +1696,7 @@ void lprHandleReceiveJob(WiFiClient &client) {
               }
               remaining -= n;
               fileBytes += n;
+              updateOledPrintProgress(jobBytes + fileBytes);
             }
           } else {
             if (!client.connected()) {
@@ -1663,6 +1728,7 @@ void lprHandleReceiveJob(WiFiClient &client) {
                 ok = false;
                 break;
               }
+              updateOledPrintProgress(jobBytes + fileBytes);
             }
           } else {
             if (millis() - lastDataMs > IO_TIMEOUT_MS) {
@@ -1709,7 +1775,9 @@ void handleLprClient(WiFiClient &client) {
   }
 
   if (cmd == 0x02) {
+    beginOledPrint();
     lprHandleReceiveJob(client);
+    endOledPrint("LPR ended", "Check printer output");
   } else {
     Serial.printf("[LPR] Command 0x%02X is unsupported. Closing the connection.\n", cmd);
   }
@@ -1780,6 +1848,7 @@ void servePrintClients() {
       handleRawClient(rawClient);
     } else {
       Serial.println("[RAW] Printer is disconnected, busy, or in an error state. Rejecting the connection.");
+      endOledPrint("Not ready", "Check the printer");
       rawClient.stop();
     }
   }
