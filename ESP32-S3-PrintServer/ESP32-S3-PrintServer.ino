@@ -73,6 +73,7 @@ constexpr bool ENABLE_PJL_STATUS = false; // Pantum jobs use the Windows driver 
 constexpr bool ENABLE_MOBILE_IPP = false; // Upstream IPP generates HP PCL, which this build does not use.
 
 const uint16_t RAW_PORT   = 9100;         // JetDirect/AppSocket
+constexpr uint32_t RAW_IDLE_TIMEOUT_MS = 120000; // Two minutes without incoming data.
 const uint16_t LPR_PORT   = 515;          // LPD (RFC 1179)
 
 // Select the USB printer-class (0x07) interface, usually 0. Use SCAN_ONLY_MODE and
@@ -1582,7 +1583,7 @@ void handleRawClient(WiFiClient &client) {
         updateOledPrintProgress(jobBytes);
       }
     } else {
-      if (millis() - lastDataMs > 15000) {
+      if (millis() - lastDataMs >= RAW_IDLE_TIMEOUT_MS) {
         Serial.println("[RAW] Connection idle timeout. Closing the connection.");
         idleTimeout = true;
         break;
