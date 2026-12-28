@@ -35,8 +35,13 @@
 #include <ESPmDNS.h>
 #include "MobilePrint.h"
 #include "DashboardHtml.h"
+#include "PantumUsbScan.h"
 #include <Preferences.h>
 #include <WebServer.h>
+#include <Update.h>
+#include <esp_app_desc.h>
+#include <esp_app_format.h>
+#include <esp_ota_ops.h>
 #include <Adafruit_NeoPixel.h>
 #include "esp_eap_client.h" // Use the WPA2-Enterprise API in ESP-IDF 5.1 and later.
                             // The SDK removed the older esp_wpa2.h header.
@@ -164,6 +169,8 @@ bool portalStarted = false;     // Register HTTP routes only once, even across W
 
 volatile bool printerReady = false;
 volatile uint8_t printerAddress = 0;
+volatile bool pantumScannerDetected = false;
+PantumUsbScan pantumScan;
 bool printerHasIssue = false;       // Set by PJL polling, including when the status is unknown.
 bool printerIsBusyPrinting = false; // PJL DISPLAY text indicates that the printer is printing.
 uint32_t lastKnownWriteErrors = 0;  // Baseline USB write error count. See sendToPrinter().
@@ -485,6 +492,16 @@ void clearWifiCredentials() {
 
 const char *PORTAL_AUTH_USER = "admin";
 String portalPassword = ""; // An empty password disables authentication.
+bool portalSetupArmed = false;
+uint32_t portalSetupUntil = 0;
+
+bool portalSetupOpen() {
+  return portalSetupArmed && int32_t(portalSetupUntil - millis()) > 0;
+}
+
+bool sameOriginPortalRequest() {
+  return configServer.header("Origin").equalsIgnoreCase("http://" + configServer.hostHeader());
+}
 
 void loadPortalPassword() {
   prefs.begin("portal", true); // read-only
@@ -492,13 +509,16 @@ void loadPortalPassword() {
   prefs.end();
 }
 
-void savePortalPassword(const String &pass) {
+bool savePortalPassword(const String &pass) {
+  if (portalPassword.isEmpty() && !pass.isEmpty() && !portalSetupOpen()) return false;
   portalPassword = pass;
+  portalSetupArmed = false;
   prefs.begin("portal", false);
   prefs.putString("pass", pass);
   prefs.end();
   Serial.println(pass.length() > 0 ? "[NVS] Portal password set."
                                     : "[NVS] Portal password removed.");
+  return true;
 }
 
 // Call first in each protected HTTP handler. On authentication failure, this sends HTTP
@@ -508,6 +528,109 @@ bool requirePortalAuth() {
   if (configServer.authenticate(PORTAL_AUTH_USER, portalPassword.c_str())) return true;
   configServer.requestAuthentication();
   return false;
+}
+
+// The OTA upload is streamed into the inactive app slot. Commit only after the
+// request body is complete and the image has passed the ESP32 update checks.
+size_t otaImageSize = 0;
+bool otaUploadComplete = false;
+bool otaRestartPending = false;
+uint32_t otaRestartAt = 0;
+const char *otaUploadError = "No firmware file was received.";
+constexpr size_t OTA_APP_DESCRIPTOR_OFFSET =
+    sizeof(esp_image_header_t) + sizeof(esp_image_segment_header_t);
+constexpr size_t OTA_MIN_HEADER = OTA_APP_DESCRIPTOR_OFFSET + sizeof(uint32_t);
+
+int otaRequestError() {
+  if (WiFi.status() != WL_CONNECTED || portalPassword.isEmpty()) return 403;
+  if (!configServer.authenticate(PORTAL_AUTH_USER, portalPassword.c_str())) return 401;
+  if (configServer.header("X-ESP32-OTA") != "1" ||
+      configServer.header("Content-Type") != "application/octet-stream") return 415;
+  return 0;
+}
+
+void handleOtaBody() {
+  // WebServer also calls its upload callback for multipart. This route accepts
+  // only a raw application image, and raw() is valid only for a raw upload.
+  if (configServer.header("Content-Type") != "application/octet-stream") return;
+  HTTPRaw &body = configServer.raw();
+  if (body.status == RAW_START) {
+    if (Update.isRunning()) Update.abort();
+    otaUploadComplete = false;
+    otaImageSize = 0;
+    otaUploadError = "No firmware file was received.";
+    if (otaRequestError() || otaRestartPending) return;
+    const esp_partition_t *target = esp_ota_get_next_update_partition(nullptr);
+    if (!target) {
+      otaUploadError = "The flash layout has no second OTA app slot.";
+      return;
+    }
+    const String length = configServer.header("Content-Length");
+    char *end = nullptr;
+    const unsigned long bytes = strtoul(length.c_str(), &end, 10);
+    if (length.isEmpty() || *end || bytes < OTA_MIN_HEADER || bytes > target->size) {
+      otaUploadError = "The firmware image size is invalid for this OTA slot.";
+      return;
+    }
+    otaImageSize = bytes;
+    otaUploadError = nullptr;
+  } else if (body.status == RAW_WRITE && otaImageSize && !otaUploadError) {
+    if (!Update.isRunning()) {
+      uint32_t appMagic = 0;
+      if (body.currentSize >= OTA_MIN_HEADER) {
+        memcpy(&appMagic, body.buf + OTA_APP_DESCRIPTOR_OFFSET, sizeof(appMagic));
+      }
+      if (body.buf[0] != ESP_IMAGE_HEADER_MAGIC || appMagic != ESP_APP_DESC_MAGIC_WORD) {
+        otaUploadError = "Select the application .ino.bin from Arduino IDE.";
+        return;
+      }
+      if (!Update.begin(otaImageSize, U_FLASH)) {
+        otaUploadError = "Could not open the inactive OTA app slot.";
+        return;
+      }
+    }
+    if (body.totalSize > otaImageSize || Update.write(body.buf, body.currentSize) != body.currentSize) {
+      otaUploadError = "The firmware upload could not be written.";
+      Update.abort();
+    }
+  } else if (body.status == RAW_END && !otaUploadError) {
+    otaUploadComplete = body.totalSize == otaImageSize && Update.isRunning();
+  } else if (body.status == RAW_ABORTED) {
+    if (Update.isRunning()) Update.abort();
+    otaUploadComplete = false;
+    otaUploadError = "The firmware transfer was interrupted.";
+  }
+}
+
+void handleOtaComplete() {
+  const int error = otaRequestError();
+  if (error == 401) {
+    configServer.requestAuthentication();
+    return;
+  }
+  if (error == 403) {
+    configServer.send(403, "text/plain", "Set a portal password and connect the ESP32 to your Wi-Fi to use OTA.");
+    return;
+  }
+  if (error) {
+    configServer.send(error, "text/plain", "Send an application .bin through the firmware update form.");
+    return;
+  }
+  if (!otaUploadComplete || otaUploadError) {
+    if (Update.isRunning()) Update.abort();
+    configServer.send(400, "text/plain", otaUploadError ? otaUploadError : "The firmware upload is incomplete.");
+    return;
+  }
+  otaUploadComplete = false;
+  if (!Update.end()) {
+    Serial.printf("[OTA] Image rejected: %s\n", Update.errorString());
+    configServer.send(400, "text/plain", "The ESP32 rejected the firmware image.");
+    return;
+  }
+  Serial.printf("[OTA] App image accepted (%u bytes). Restarting.\n", (unsigned)otaImageSize);
+  configServer.send(200, "text/plain", "Firmware verified. The ESP32 is restarting.");
+  otaRestartAt = millis() + 1200;
+  otaRestartPending = true;
 }
 
 // ==================== RESET BUTTON ====================
@@ -547,6 +670,12 @@ void checkResetButton() {
   } else {
     if (resetButtonWasDown) {
       Serial.println("[RESET] Button released. Reset canceled.");
+      const uint32_t held = millis() - resetButtonPressStart;
+      if (portalPassword.isEmpty() && held >= 75 && held <= 2000) {
+        portalSetupArmed = true;
+        portalSetupUntil = millis() + 120000;
+        Serial.println("[Portal] Initial password setup is open for two minutes.");
+      }
     }
     resetButtonWasDown = false;
     resetHeldOverrideLed = false;
@@ -777,9 +906,34 @@ void handleApiStatus() {
   j += "\"usb\":{";
   j += "\"attached\":" + String(printerReady ? "true" : "false") + ",";
   j += "\"address\":" + String((int)printerAddress) + ",";
+  j += "\"scanSupported\":" + String(pantumScannerDetected && printerReady ? "true" : "false") + ",";
   j += "\"epOut\":\"0x" + String(usb.vendorOutEndpoint(printerAddress), HEX) + "\",";
   j += "\"epIn\":\"0x" + String(usb.vendorInEndpoint(printerAddress), HEX) + "\",";
   j += "\"mps\":" + String(usb.vendorOutPacketSize(printerAddress));
+  // Report the descriptors seen by this host at its negotiated USB speed.
+  EspUsbHostInterfaceInfo interfaces[ESP_USB_HOST_MAX_INTERFACES];
+  EspUsbHostEndpointInfo endpoints[ESP_USB_HOST_MAX_ENDPOINTS];
+  const uint8_t address = printerAddress;
+  const size_t interfaceCount = printerReady ? usb.getInterfaces(address, interfaces, ESP_USB_HOST_MAX_INTERFACES) : 0;
+  const size_t endpointCount = printerReady ? usb.getEndpoints(address, endpoints, ESP_USB_HOST_MAX_ENDPOINTS) : 0;
+  j += ",\"interfaces\":[";
+  for (size_t i = 0; i < interfaceCount; ++i) {
+    if (i != 0) j += ",";
+    const auto &interfaceInfo = interfaces[i];
+    j += "{\"number\":" + String(interfaceInfo.number);
+    j += ",\"alternate\":" + String(interfaceInfo.alternate);
+    j += ",\"class\":\"0x" + String(interfaceInfo.interfaceClass, HEX) + "\"}";
+  }
+  j += "],\"endpoints\":[";
+  for (size_t i = 0; i < endpointCount; ++i) {
+    if (i != 0) j += ",";
+    const auto &endpoint = endpoints[i];
+    j += "{\"interface\":" + String(endpoint.interfaceNumber);
+    j += ",\"address\":\"0x" + String(endpoint.address, HEX) + "\"";
+    j += ",\"attributes\":" + String(endpoint.attributes);
+    j += ",\"maxPacketSize\":" + String(endpoint.maxPacketSize) + "}";
+  }
+  j += "]";
   j += "},";
   j += "\"wifi\":{";
   j += "\"ssid\":\"" + jsonEscape(savedSsid) + "\",";
@@ -789,7 +943,13 @@ void handleApiStatus() {
   j += "},";
   j += "\"system\":{";
   j += "\"uptime\":" + String(millis() / 1000) + ",";
-  j += "\"freeHeap\":" + String(ESP.getFreeHeap());
+  j += "\"freeHeap\":" + String(ESP.getFreeHeap()) + ",";
+  const esp_partition_t *runningApp = esp_ota_get_running_partition();
+  const esp_partition_t *otaTarget = esp_ota_get_next_update_partition(nullptr);
+  j += "\"appSlot\":\"" + String(runningApp ? runningApp->label : "") + "\",";
+  j += "\"otaMaxBytes\":" + String(otaTarget ? otaTarget->size : 0) + ",";
+  j += "\"portalSetupOpen\":" + String(portalSetupOpen() ? "true" : "false") + ",";
+  j += "\"otaEnabled\":" + String(otaTarget && !portalPassword.isEmpty() ? "true" : "false");
   j += "}";
   j += "}";
 
@@ -812,6 +972,65 @@ void handleConfigRoot() {
     return;
   }
   configServer.send(200, "text/html; charset=utf-8", buildWifiSetupHtml());
+}
+
+bool printerCanAcceptJob();
+
+void handlePantumScan() {
+  if (!requirePortalAuth()) return;
+  if (configServer.header("X-ESP32-Scan") != "1") {
+    configServer.send(400, "text/plain", "Use the dashboard Scan button.");
+    return;
+  }
+  if (!pantumScannerDetected || !printerCanAcceptJob()) {
+    configServer.send(409, "text/plain", "The Pantum scanner is unavailable or the printer is busy.");
+    return;
+  }
+  PantumScanPdf pdf(configServer);
+  if (!pdf.prepare()) {
+    configServer.send(503, "text/plain", "The PDF could not be prepared.");
+    return;
+  }
+  uint8_t *row = static_cast<uint8_t *>(malloc(PantumUsbScan::UsbRowBytes));
+  if (!row) {
+    configServer.send(503, "text/plain", "The scan buffer could not be allocated.");
+    return;
+  }
+  const bool opened = pantumScan.open(printerAddress);
+  if (!opened || !pantumScan.start()) {
+    const bool finished = pantumScan.finish();
+    const bool disconnected = pantumScan.disconnected() || !printerReady;
+    const bool released = pantumScan.close();
+    free(row);
+    if (disconnected) {
+      configServer.send(503, "text/plain", "The Pantum disconnected from USB while starting the scan.");
+    } else {
+      String message = String("Scan stopped while ") +
+          (opened ? pantumScan.stage() : "opening the USB scanner") + ".";
+      if (opened && pantumScan.notices()) {
+        message += " Pantum sent " + String(pantumScan.notices()) + " status messages (ASP 4).";
+      }
+      if (!finished || !released) message += " The scanner session did not close cleanly.";
+      message += " Check the printer display before retrying.";
+      configServer.send(502, "text/plain", message);
+    }
+    return;
+  }
+  configServer.sendHeader("Content-Disposition", "attachment; filename=pantum-scan.pdf");
+  configServer.sendHeader("Cache-Control", "no-store");
+  configServer.chunkResponseBegin("application/pdf");
+  configServer.chunkWrite(pdf.prefix.c_str(), pdf.prefix.length());
+  const bool imageSent = pantumScan.stream(row, PantumScanPdf::writeRow, &pdf);
+  const bool finished = pantumScan.finish();
+  const bool scanComplete = imageSent && finished;
+  if (!scanComplete) pantumScan.close();
+  const bool sent = scanComplete && pdf.finish();
+  free(row);
+  if (!sent) configServer.client().stop();
+  configServer.chunkResponseEnd();
+  Serial.printf("[Scan] Result: PDF=%s, PDF image stream=%lu bytes, scanner close=%s\n",
+                sent ? "done" : "incomplete", (unsigned long)pdf.compressedBytes,
+                finished ? "done" : "failed");
 }
 
 // Scan Wi-Fi only when the user requests it on the setup page. This synchronous call
@@ -853,7 +1072,14 @@ void handleConfigSave() {
   // Set the optional portal password if entered during setup. An empty field keeps the
   // existing setting.
   if (portalPass.length() > 0) {
-    savePortalPassword(portalPass);
+    if (!sameOriginPortalRequest()) {
+      configServer.send(403, "text/plain", "Save the password from the ESP32 setup page.");
+      return;
+    }
+    if (!savePortalPassword(portalPass)) {
+      configServer.send(403, "text/plain", "Tap BOOT on the ESP32 before setting the first portal password.");
+      return;
+    }
   }
 
   // Empty credential fields preserve saved values. To explicitly clear the Wi-Fi
@@ -915,8 +1141,15 @@ void handleConfigNotFound() {
 // password. Setting the first one is allowed without authentication.
 void handlePortalPasswordSave() {
   if (!requirePortalAuth()) return;
+  if (!sameOriginPortalRequest()) {
+    configServer.send(403, "text/plain", "Save the password from the ESP32 dashboard.");
+    return;
+  }
   String newPass = configServer.arg("portalpass");
-  savePortalPassword(newPass);
+  if (!savePortalPassword(newPass)) {
+    configServer.send(403, "text/plain", "Tap BOOT on the ESP32 before setting the first portal password.");
+    return;
+  }
   configServer.sendHeader("Location", "/");
   configServer.send(303);
 }
@@ -932,6 +1165,10 @@ void ensurePortalRunning() {
   configServer.on("/set-portal-pass", HTTP_POST, handlePortalPasswordSave);
   configServer.on("/api/wifi-scan", HTTP_GET, handleWifiScanApi);
   configServer.on("/api/status", HTTP_GET, handleApiStatus);
+  const char *requestHeaders[] = {"X-ESP32-Scan", "X-ESP32-OTA", "Content-Type", "Content-Length", "Origin"};
+  configServer.collectHeaders(requestHeaders, sizeof(requestHeaders) / sizeof(requestHeaders[0]));
+  configServer.on("/api/scan", HTTP_POST, handlePantumScan);
+  configServer.on("/api/firmware", HTTP_POST, handleOtaComplete, handleOtaBody);
   configServer.on(UPNP_DESCRIPTION_PATH, HTTP_GET, handleUpnpDescription);
   configServer.onNotFound(handleConfigNotFound);
   configServer.begin();
@@ -967,6 +1204,7 @@ void startConfigPortal() {
   setLedState(LED_STATE_AP_CONFIG);
 
   while (true) {
+    pantumScan.poll();
     configServer.handleClient();
     PrinterDiscovery::poll(usb, PRINTER_INTERFACE_NUMBER);
     checkResetButton(); // Update the reset button and its LED state on every iteration.
@@ -1155,6 +1393,7 @@ void onUsbDeviceConnected(const EspUsbHostDeviceInfo &device) {
 
   if (ok) {
     printerAddress = device.address;
+    pantumScannerDetected = device.vid == 0x232b && device.pid == 0x0e20;
     printerReady = true;
     if (device.vid == 0x232b && device.pid == 0x0e20) PrinterDiscovery::connected(device.address);
     printerHasIssue = false; // Reset the error state until the first PJL status poll.
@@ -1207,6 +1446,7 @@ void onUsbDeviceDisconnected(const EspUsbHostDeviceInfo &device) {
     usb.vendorWriteQueueEnd(printerAddress);
     printerReady = false;
     printerAddress = 0;
+    pantumScannerDetected = false;
     printerHasIssue = false;
     printerIsBusyPrinting = false;
     printerManufacturer = "";
@@ -1866,6 +2106,11 @@ void servePrintClients() {
 }
 
 void loop() {
+  if (otaRestartPending) {
+    if (int32_t(millis() - otaRestartAt) >= 0) ESP.restart();
+    delay(5);
+    return;
+  }
   checkResetButton(); // Update the reset button and LED on each iteration.
 
   if (WiFi.status() != WL_CONNECTED) {
@@ -1876,6 +2121,7 @@ void loop() {
     }
   }
 
+  pantumScan.poll();
   configServer.handleClient(); // Serve the portal while connected to Wi-Fi.
   loopSsdp();                  // Answer discovery requests and renew SSDP announcements.
   PrinterDiscovery::poll(usb, PRINTER_INTERFACE_NUMBER);
