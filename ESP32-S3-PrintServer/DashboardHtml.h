@@ -31,6 +31,8 @@ h1{font-size:1.35rem;font-weight:600;margin-bottom:4px}
 .btn{padding:10px 16px;border:none;border-radius:8px;font-size:.9rem;font-weight:600;cursor:pointer;width:100%;margin-top:12px}
 .btn-danger{background:#991b1b;color:#fca5a5}.btn-danger:hover{background:#7f1d1d}
 .btn-primary{background:#3b82f6;color:#fff}.btn-primary:hover{background:#2563eb}
+.btn.btn-primary:disabled{background:#334155;color:#cbd5e1;cursor:default}
+.scan-note{margin:8px 0 0;color:#94a3b8;font-size:.82rem}
 .raw{margin-top:8px;color:#64748b;font-size:.78rem;line-height:1.5;word-break:break-all;white-space:pre-wrap}
 .two{display:grid;grid-template-columns:1fr 1fr;gap:16px}
 @media(max-width:620px){.two{grid-template-columns:1fr}.topbar{flex-direction:column}}
@@ -56,6 +58,8 @@ ol b{color:#e2e8f0}
       <div class="row"><span class="k" data-i18n="model">-</span><span class="v" id="p-mdl">—</span></div>
       <div class="row"><span class="k" data-i18n="serial">-</span><span class="v" id="p-sn">—</span></div>
       <div class="raw" id="p-raw"></div>
+      <button class="btn btn-primary" id="scan-button" type="button" disabled aria-describedby="scan-status">Scan</button>
+      <p class="scan-note" id="scan-status" aria-live="polite">Connect a supported Pantum scanner.</p>
     </div>
 
     <div class="card">
@@ -89,6 +93,13 @@ ol b{color:#e2e8f0}
                       border-radius:8px;color:#e2e8f0;font-size:.9rem;box-sizing:border-box">
         <div class="raw" style="margin-top:6px" data-i18n="portalPassHint">-</div>
         <button class="btn btn-primary" type="submit" data-i18n="portalPassBtn">-</button>
+      </form>
+      <form id="firmware-form" style="margin-top:14px;padding-top:14px;border-top:1px solid #293548">
+        <label class="k" for="firmware-file">Firmware update</label>
+        <input id="firmware-file" type="file" accept=".bin,application/octet-stream"
+               style="display:block;width:100%;margin-top:8px" disabled required>
+        <button id="firmware-upload" class="btn btn-primary" type="submit" disabled>Update firmware</button>
+        <p id="firmware-status" class="scan-note" aria-live="polite">Checking OTA availability.</p>
       </form>
     </div>
   </div>
@@ -125,7 +136,7 @@ var T = {
     uptime: 'Uptime', freeMem: 'Free memory', resetWifi: 'Reset WiFi settings',
     confirmReset: 'Reset saved WiFi settings and reboot the board?',
     portalPass: 'Portal password',
-    portalPassHint: 'Leave blank and save to remove protection. After setting it, the browser will '
+    portalPassHint: 'Tap BOOT before setting the first password. Leave blank and save to remove protection. After setting it, the browser will '
                     + 'ask for a login/password the next time you open the portal (login: admin).',
     portalPassBtn: 'Save password',
     setupTitle: 'Adding the printer on a computer',
@@ -155,11 +166,143 @@ function applyI18n(){
   });
 }
 
+var scanBusy = false;
+var scanReady = false;
+var scanResult = '';
+var scanProgress = '';
+var otaStatus = null;
+var otaBusy = false;
+var otaMessage = '';
+
+function renderFirmwareControl() {
+  var available = otaStatus && otaStatus.otaEnabled && !otaBusy && !scanBusy;
+  $('firmware-file').disabled = !available;
+  $('firmware-upload').disabled = !available || !$('firmware-file').files.length;
+  $('firmware-status').textContent = otaMessage ||
+    (!otaStatus ? 'Checking OTA availability.' :
+     !otaStatus.otaMaxBytes ? 'This flash layout has no second OTA app slot.' :
+     !otaStatus.otaEnabled ? (otaStatus.portalSetupOpen ? 'Set a portal password to enable OTA.'
+                             : 'Tap BOOT, then set a portal password to enable OTA.') :
+     'Select the application .ino.bin exported from Arduino IDE.');
+}
+
+function uploadFirmware(event) {
+  event.preventDefault();
+  if ($('firmware-upload').disabled) return;
+  var file = $('firmware-file').files[0];
+  if (!file.size || file.size > otaStatus.otaMaxBytes) {
+    otaMessage = 'Choose a firmware image that fits the OTA slot.';
+    renderFirmwareControl();
+    return;
+  }
+  otaBusy = true;
+  otaMessage = 'Uploading firmware. Keep the ESP32 powered on.';
+  updateScanControl();
+  var request = new XMLHttpRequest();
+  request.open('POST', '/api/firmware');
+  request.setRequestHeader('Content-Type', 'application/octet-stream');
+  request.setRequestHeader('X-ESP32-OTA', '1');
+  request.upload.onprogress = function(progress){
+    if (!progress.lengthComputable) return;
+    otaMessage = progress.loaded === progress.total ? 'Verifying firmware.' :
+      'Uploading firmware ' + Math.floor(100 * progress.loaded / progress.total) + '%';
+    renderFirmwareControl();
+  };
+  request.onload = function(){
+    otaMessage = request.responseText || 'The update did not complete.';
+    if (request.status === 200) {
+      otaBusy = false;
+      $('firmware-file').value = '';
+      otaStatus = null;
+      scanReady = false;
+      updateScanControl();
+      setTimeout(update, 3000);
+    } else {
+      otaBusy = false;
+      updateScanControl();
+    }
+  };
+  request.onerror = function(){
+    otaBusy = false;
+    otaMessage = 'The firmware upload was interrupted. Reconnect and try again.';
+    updateScanControl();
+  };
+  request.send(file);
+}
+
+function updateScanControl() {
+  $('scan-button').disabled = scanBusy || otaBusy || !scanReady;
+  $('scan-status').textContent = scanBusy ? scanProgress
+    : scanResult || (scanReady ? 'A4 PDF, 300 dpi color'
+                               : 'Scan is available when the supported Pantum is ready.');
+  renderFirmwareControl();
+}
+
+async function scanPage() {
+  if (scanBusy || otaBusy || !scanReady) return;
+  scanBusy = true;
+  scanResult = '';
+  var startedAt = Date.now();
+  var received = 0;
+  function showProgress() {
+    var seconds = Math.floor((Date.now() - startedAt) / 1000);
+    scanProgress = received ? 'Receiving PDF · ' + (received / 1048576).toFixed(2) + ' MB'
+                            : 'Waiting for the scanner to start';
+    scanProgress += ' · ' + seconds + ' s. Keep this page open.';
+    updateScanControl();
+  }
+  showProgress();
+  var progressTimer = setInterval(showProgress, 1000);
+  try {
+    var response = await fetch('/api/scan', {method:'POST', headers:{'X-ESP32-Scan':'1'}});
+    if (!response.ok) throw new Error(await response.text());
+    var image;
+    if (response.body && response.body.getReader) {
+      var reader = response.body.getReader();
+      var chunks = [];
+      while (true) {
+        var chunk = await reader.read();
+        if (chunk.done) break;
+        received += chunk.value.byteLength;
+        chunks.push(chunk.value);
+      }
+      image = new Blob(chunks, {type:'application/pdf'});
+    } else {
+      image = await response.blob();
+    }
+    var trailer = await image.slice(-16).text();
+    if (!trailer.trimEnd().endsWith('%%EOF')) {
+      throw new Error('The scan download was incomplete.');
+    }
+    var url = URL.createObjectURL(image);
+    var link = document.createElement('a');
+    link.href = url;
+    link.download = 'pantum-scan.pdf';
+    document.body.appendChild(link);
+    link.click();
+    link.remove();
+    setTimeout(function(){ URL.revokeObjectURL(url); }, 30000);
+    scanResult = 'Scan downloaded.';
+  } catch (error) {
+    scanResult = error.message || 'Scan failed.';
+  } finally {
+    clearInterval(progressTimer);
+    scanBusy = false;
+    scanReady = false;
+    updateScanControl();
+    update();
+  }
+}
+
 function update(){
+  if (scanBusy || otaBusy) return;
   fetch('/api/status').then(function(r){return r.json()}).then(function(d){
     $('ipaddr').textContent = d.wifi.ip;
 
     var st=d.printer.state;
+    otaStatus = d.system;
+    scanReady = d.usb.scanSupported && st === 'ready';
+    updateScanControl();
     if(st==='ready') setB('p-state','b-green',T.stReady);
     else if(st==='printing') setB('p-state','b-green',T.stPrinting);
     else if(st==='issue') setB('p-state','b-yellow',T.stIssue);
@@ -189,9 +332,15 @@ function update(){
     for (var i = 0; i < pm.length; i++) pm[i].textContent = mdlName;
     var ipv = document.querySelectorAll('.ipv');
     for (var i2 = 0; i2 < ipv.length; i2++) ipv[i2].textContent = d.wifi.ip;
-  }).catch(function(e){ console.error(e) });
+  }).catch(function(e){ scanReady = false; updateScanControl(); console.error(e) });
 }
 applyI18n();
+$('scan-button').addEventListener('click', scanPage);
+$('firmware-file').addEventListener('change', function(){
+  otaMessage = '';
+  renderFirmwareControl();
+});
+$('firmware-form').addEventListener('submit', uploadFirmware);
 update();
 setInterval(update, 2000);
 </script>
